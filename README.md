@@ -51,6 +51,8 @@ The brows mesh follows the face and carries a paintable transparency map. For EE
 
 See [the local verification record](research/vtr/evidence/VTR-008C/results.md) for the differences between this relightable asset and the studio renderer. The exporter lives under src/studio and has no additional dependencies.
 
+For offline, read-only GLB inspection, see the [asset statistics utility](docs/GLB-STATS.md) and [morph target integrity audit](docs/GLB-MORPH-AUDIT.md).
+
 ## Put it online
 
 `.github/workflows/pages.yml` puts the app on GitHub Pages after every change to `main`. It needs one setting, once: **Settings → Pages → Source: GitHub Actions**. Any other static host works too: copy `index.html`, `LICENSE`, `assets`, `css`, `src`, `vendor` and `docs`.

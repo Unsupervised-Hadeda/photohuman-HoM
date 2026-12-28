@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/studio/**'
       - 'tools/glb-stats.mjs'
+      - 'tools/glb-morph-audit.mjs'
       - 'tests/studio/**'
       - '.github/workflows/studio-tests.yml'
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - 'src/studio/**'
       - 'tools/glb-stats.mjs'
+      - 'tools/glb-morph-audit.mjs'
       - 'tests/studio/**'
       - '.github/workflows/studio-tests.yml'
   workflow_dispatch:
@@ -35,4 +37,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: node --test tests/studio/glb.test.mjs tests/studio/glb-stats.test.mjs
+      - run: node --test tests/studio/glb.test.mjs tests/studio/glb-stats.test.mjs tests/studio/glb-morph-audit.test.mjs
