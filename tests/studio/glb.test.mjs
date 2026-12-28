@@ -144,6 +144,17 @@ test('accepts in-range triangle indices for unsigned index types', async () => {
   }
 })
 
+test('preserves noncanonical triangle index order for unsigned index types', async () => {
+  for (const IndexArray of [Uint8Array, Uint16Array, Uint32Array]) {
+    const glb = new GLB()
+    glb.mesh('triangle', triangleMesh(new IndexArray([2, 0, 1])), {})
+
+    const { doc, binary } = await readGlb(glb.finish())
+    const indices = doc.meshes[0].primitives[0].indices
+    assert.deepEqual(accessorData(doc, binary, indices), [2, 0, 1], IndexArray.name)
+  }
+})
+
 test('rejects out-of-range mesh indices without mutating the writer', async () => {
   for (const [invalidIndex, IndexArray] of [
     [3, Uint16Array],
