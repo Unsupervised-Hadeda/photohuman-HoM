@@ -11,6 +11,8 @@ const FLOAT32_BYTES = 4
 const VEC3_COMPONENTS = 3
 const FLOAT32_MAX = 3.4028234663852886e38
 const MAX_DECODE_BYTES = 64 * 1024 * 1024
+const MAX_OVERLAP_EXAMPLES = 32
+const MAX_OVERLAP_BUFFER_GROUPS = 32
 const NON_ZERO_EPSILON = 1e-8
 const SUSPICIOUS_DISPLACEMENT_RATIO = 0.25
 const SUSPICIOUS_BOUNDS_EXPANSION_RATIO = 1.5
@@ -774,7 +776,11 @@ function auditParsed(parsed, filePath = null) {
                   : 'audited',
             }
             attributes.push(report)
-            targetUses.push({ ...report, ranges: layout.ranges })
+            targetUses.push({
+              ...report,
+              ranges: layout.ranges,
+              baseBufferViewBytes: layout.baseView?.bytes ?? null,
+            })
           } catch (error) {
             diagnostics.push(diagnostic(
               error.severity ?? 'ERROR',
@@ -939,6 +945,46 @@ function auditParsed(parsed, filePath = null) {
   }
 }
 
+function compareRangeEnds(left, right) {
+  return left.absoluteEnd - right.absoluteEnd
+    || left.accessorIndex - right.accessorIndex
+    || left.role.localeCompare(right.role)
+}
+
+function heapPush(heap, range) {
+  let index = heap.length
+  heap.push(range)
+  while (index > 0) {
+    const parentIndex = Math.floor((index - 1) / 2)
+    if (compareRangeEnds(heap[parentIndex], range) <= 0) break
+    heap[index] = heap[parentIndex]
+    index = parentIndex
+  }
+  heap[index] = range
+}
+
+function heapPop(heap) {
+  const first = heap[0]
+  const last = heap.pop()
+  if (heap.length > 0) {
+    let index = 0
+    while (true) {
+      const leftIndex = index * 2 + 1
+      const rightIndex = leftIndex + 1
+      if (leftIndex >= heap.length) break
+      const childIndex = rightIndex < heap.length
+        && compareRangeEnds(heap[rightIndex], heap[leftIndex]) < 0
+        ? rightIndex
+        : leftIndex
+      if (compareRangeEnds(last, heap[childIndex]) <= 0) break
+      heap[index] = heap[childIndex]
+      index = childIndex
+    }
+    heap[index] = last
+  }
+  return first
+}
+
 function analyzeStorage(targetUses) {
   const diagnostics = []
   const baseGroups = new Map()
@@ -947,6 +993,7 @@ function analyzeStorage(targetUses) {
   const accessorUses = new Map()
   const intervals = new Map()
   const interleavedRangesNotChecked = new Map()
+  const baseBufferViewZeroCache = new Map()
   const keyOfTarget = (target) => `${target.meshIndex}/${target.primitiveIndex}/${target.targetIndex}/${target.semantic}`
 
   for (const target of targetUses) {
@@ -988,20 +1035,36 @@ function analyzeStorage(targetUses) {
   for (const [bufferViewIndex, targets] of baseGroups) {
     const distinctAccessors = [...new Set(targets.map(({ accessorIndex }) => accessorIndex))]
     if (targets.length < 2) continue
-    const verifiedZero = targets.every((target) =>
-      target.storage === 'sparse-explicit' && target.explicitBaseIsZero === true)
-    const sharedKind = verifiedZero ? 'shared-zero-base' : 'shared-base'
+    const sparseTargets = targets.filter(({ storage }) => storage === 'sparse-explicit')
+    const sparseExplicitAccessorIndices = [...new Set(sparseTargets.map(({ accessorIndex }) => accessorIndex))]
+    const verifiedZeroSparseAccessorIndices = [...new Set(sparseTargets
+      .filter(({ explicitBaseIsZero }) => explicitBaseIsZero === true)
+      .map(({ accessorIndex }) => accessorIndex))]
+    const verifiedZero = sparseExplicitAccessorIndices.length > 1
+      && verifiedZeroSparseAccessorIndices.length === sparseExplicitAccessorIndices.length
+    const viewBytes = targets.find(({ baseBufferViewBytes }) => baseBufferViewBytes)?.baseBufferViewBytes
+    if (!baseBufferViewZeroCache.has(bufferViewIndex)) {
+      baseBufferViewZeroCache.set(bufferViewIndex, viewBytes?.every((byte) => byte === 0) === true)
+    }
+    const bufferViewFullyZero = baseBufferViewZeroCache.get(bufferViewIndex)
+    const denseAccessorIndices = [...new Set(targets
+      .filter(({ storage }) => storage === 'dense')
+      .map(({ accessorIndex }) => accessorIndex))]
     sharedBaseBufferViews.push({
       bufferViewIndex,
       accessorIndices: distinctAccessors,
+      sparseExplicitAccessorIndices,
+      verifiedZeroSparseAccessorIndices,
+      denseAccessorIndices,
       targets: [...new Set(targets.map(keyOfTarget))],
       baseClassification: verifiedZero ? 'verified-zero' : 'non-zero-or-unverified',
+      bufferViewFullyZero,
     })
     diagnostics.push(diagnostic(
       'INFO',
-      sharedKind,
+      verifiedZero ? 'shared-zero-base' : 'shared-base',
       verifiedZero
-        ? `Sparse morph targets share explicit zero-filled base bufferView ${bufferViewIndex}; this is a reader-compatibility observation, not invalid glTF`
+        ? `Distinct sparse morph accessors share verified explicit zero base ranges in bufferView ${bufferViewIndex}; entire bufferView zero-filled: ${bufferViewFullyZero}; this is a reader-compatibility observation, not invalid glTF`
         : `Morph targets share base bufferView ${bufferViewIndex}; shared storage alone does not establish overlapping accessor data`,
       { bufferViewIndex },
     ))
@@ -1032,43 +1095,83 @@ function analyzeStorage(targetUses) {
   }
 
   const overlappingAccessorRanges = []
+  const overlapGroups = []
+  let totalOverlappingRangePairCount = 0
+  let overlappingBufferGroupCount = 0
   for (const [bufferIndex, ranges] of intervals) {
-    const uniqueRanges = new Map(ranges.map((range) => [
-      `${range.accessorIndex}/${range.role}/${range.bufferViewIndex}/${range.start}/${range.end}`,
-      range,
-    ]))
+    const uniqueRanges = new Map()
+    for (const range of ranges) {
+      uniqueRanges.set(
+        `${range.accessorIndex}/${range.role}/${range.bufferViewIndex}/${range.start}/${range.end}`,
+        range,
+      )
+    }
     const ordered = [...uniqueRanges.values()].sort((a, b) =>
-      a.absoluteStart - b.absoluteStart || a.absoluteEnd - b.absoluteEnd || a.accessorIndex - b.accessorIndex)
-    for (let left = 0; left < ordered.length; left++) {
-      for (let right = left + 1; right < ordered.length; right++) {
-        const first = ordered[left]
-        const second = ordered[right]
-        if (second.absoluteStart >= first.absoluteEnd) break
-        if (
-          (first.accessorIndex !== second.accessorIndex || first.role !== second.role)
-          && first.absoluteStart < second.absoluteEnd
-          && second.absoluteStart < first.absoluteEnd
-        ) {
-          overlappingAccessorRanges.push({
+      a.absoluteStart - b.absoluteStart
+      || a.absoluteEnd - b.absoluteEnd
+      || a.accessorIndex - b.accessorIndex
+      || a.role.localeCompare(b.role))
+    const active = new Set()
+    const endHeap = []
+    let overlapCount = 0
+    const examples = []
+
+    for (const range of ordered) {
+      while (endHeap.length > 0 && endHeap[0].absoluteEnd <= range.absoluteStart) {
+        active.delete(heapPop(endHeap))
+      }
+      overlapCount += active.size
+      if (overlappingAccessorRanges.length < MAX_OVERLAP_EXAMPLES) {
+        for (const first of active) {
+          if (overlappingAccessorRanges.length >= MAX_OVERLAP_EXAMPLES) break
+          const example = {
             bufferIndex,
             firstBufferViewIndex: first.bufferViewIndex,
             firstAccessorIndex: first.accessorIndex,
             firstRole: first.role,
-            secondBufferViewIndex: second.bufferViewIndex,
-            secondAccessorIndex: second.accessorIndex,
-            secondRole: second.role,
-          })
+            secondBufferViewIndex: range.bufferViewIndex,
+            secondAccessorIndex: range.accessorIndex,
+            secondRole: range.role,
+          }
+          overlappingAccessorRanges.push(example)
+          examples.push(example)
         }
+      }
+      heapPush(endHeap, range)
+      active.add(range)
+    }
+
+    if (overlapCount > 0) {
+      totalOverlappingRangePairCount += overlapCount
+      overlappingBufferGroupCount++
+      if (overlapGroups.length < MAX_OVERLAP_BUFFER_GROUPS) {
+        overlapGroups.push({
+          bufferIndex,
+          overlapCount,
+          examples,
+          examplesTruncated: overlapCount > examples.length,
+        })
       }
     }
   }
-  for (const range of overlappingAccessorRanges) {
+
+  if (totalOverlappingRangePairCount > 0) {
     diagnostics.push(diagnostic(
       'INFO',
-      'overlapping-accessor-ranges',
-      `Morph accessor byte ranges overlap in buffer ${range.bufferIndex} (bufferViews ${range.firstBufferViewIndex}/${range.secondBufferViewIndex}, accessors ${range.firstAccessorIndex} ${range.firstRole}/${range.secondAccessorIndex} ${range.secondRole}); this physical alias is distinct from merely sharing a view`,
-      { bufferIndex: range.bufferIndex },
+      'overlapping-accessor-ranges-summary',
+      `Found ${totalOverlappingRangePairCount} overlapping accessor range pairs across ${overlappingBufferGroupCount} buffers; retained ${overlappingAccessorRanges.length} deterministic examples (maximum ${MAX_OVERLAP_EXAMPLES}); examples truncated: ${totalOverlappingRangePairCount > overlappingAccessorRanges.length}; buffer groups omitted: ${Math.max(0, overlappingBufferGroupCount - overlapGroups.length)}`,
     ))
+  }
+  const overlappingAccessorRangeSummary = {
+    totalOverlappingRangePairCount,
+    overlappingBufferGroupCount,
+    groups: overlapGroups,
+    retainedPairCount: overlappingAccessorRanges.length,
+    maxRetainedPairCount: MAX_OVERLAP_EXAMPLES,
+    retainedBufferGroupCount: overlapGroups.length,
+    maxRetainedBufferGroupCount: MAX_OVERLAP_BUFFER_GROUPS,
+    truncated: totalOverlappingRangePairCount > overlappingAccessorRanges.length
+      || overlappingBufferGroupCount > overlapGroups.length,
   }
   for (const range of interleavedRangesNotChecked.values()) {
     diagnostics.push(diagnostic(
@@ -1091,6 +1194,7 @@ function analyzeStorage(targetUses) {
     sharedSparseValueBufferViews,
     reusedAccessors,
     overlappingAccessorRanges,
+    overlappingAccessorRangeSummary,
     interleavedRangesNotChecked: [...interleavedRangesNotChecked.values()],
     diagnostics,
   }
@@ -1171,7 +1275,7 @@ function compareAudits(left, right) {
     const bMesh = reportMesh(right.report, meshIndex)
     if (!aMesh || !bMesh) {
       const item = {
-        code: aMesh ? 'additional-mesh' : 'missing-mesh',
+        code: aMesh ? 'missing-mesh' : 'additional-mesh',
         meshIndex,
         leftName: aMesh?.name ?? null,
         rightName: bMesh?.name ?? null,
@@ -1209,7 +1313,7 @@ function compareAudits(left, right) {
       const bPrimitive = reportPrimitive(bMesh, primitiveIndex)
       const context = { meshIndex, primitiveIndex }
       if (!aPrimitive || !bPrimitive) {
-        const item = { code: aPrimitive ? 'additional-primitive' : 'missing-primitive', ...context }
+        const item = { code: aPrimitive ? 'missing-primitive' : 'additional-primitive', ...context }
         differences.push(item)
         incompatibilities.push(item)
         continue

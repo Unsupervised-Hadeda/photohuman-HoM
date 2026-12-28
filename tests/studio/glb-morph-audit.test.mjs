@@ -195,6 +195,65 @@ function encodedFixture(representation, options) {
   return fixture
 }
 
+function addDenseTargetsSharingView(fixture, count) {
+  const mesh = fixture.document.meshes[0]
+  const primitive = mesh.primitives[0]
+  const bufferView = fixture.document.accessors[primitive.targets[0].POSITION].bufferView
+  for (let index = 0; index < count; index++) {
+    const accessorIndex = fixture.document.accessors.push({
+      bufferView,
+      componentType: 5126,
+      type: 'VEC3',
+      count: 4,
+    }) - 1
+    primitive.targets.push({ POSITION: accessorIndex })
+    mesh.extras.targetNames.push(`dense-${index}`)
+  }
+  fixture.bytes = glbBuffer(fixture.document, fixture.binary)
+  return fixture
+}
+
+function appendToBufferView(fixture, bufferViewIndex, bytes) {
+  const view = fixture.document.bufferViews[bufferViewIndex]
+  const insertionPoint = view.byteOffset + view.byteLength
+  fixture.binary = Buffer.concat([
+    fixture.binary.subarray(0, insertionPoint),
+    bytes,
+    fixture.binary.subarray(insertionPoint),
+  ])
+  for (const [index, otherView] of fixture.document.bufferViews.entries()) {
+    if (index !== bufferViewIndex && otherView.byteOffset >= insertionPoint) {
+      otherView.byteOffset += bytes.length
+    }
+  }
+  view.byteLength += bytes.length
+  fixture.document.buffers[0].byteLength = fixture.binary.length
+  fixture.bytes = glbBuffer(fixture.document, fixture.binary)
+  return fixture
+}
+
+function highFanoutFixture(accessorCount) {
+  const document = fixtureDocument()
+  const builder = binaryBuilder(document)
+  const position = addAccessor(document, builder, POSITION)
+  const sharedView = builder.addView(floatBytes(DELTAS[0]))
+  const targets = []
+  for (let index = 0; index < accessorCount; index++) {
+    const accessorIndex = document.accessors.push({
+      bufferView: sharedView,
+      componentType: 5126,
+      type: 'VEC3',
+      count: 4,
+    }) - 1
+    targets.push({ POSITION: accessorIndex })
+  }
+  document.meshes.push({
+    primitives: [{ attributes: { POSITION: position }, targets }],
+    extras: { targetNames: targets.map((_, index) => `target-${index}`) },
+  })
+  return glbBuffer(document, builder.bytes())
+}
+
 function diagnosticCodes(report, severity) {
   return report.diagnostics.filter((item) => item.severity === severity).map((item) => item.code)
 }
@@ -255,6 +314,52 @@ test('B/U/P encodings share logical hashes and deformation results without conta
   }
   const sharedBaseStorageDifference = compareGlbMorphs(b.bytes, u.bytes).comparison.storageDifferences[0]
   assert.ok(sharedBaseStorageDifference.sharedViewDifferences.base)
+})
+
+test('recognizes shared explicit sparse zero bases among mixed accessor references', () => {
+  const mixed = addDenseTargetsSharingView(encodedFixture('B'), 2)
+  const mixedReport = analyzeGlbMorphs(mixed.bytes)
+  const mixedGroup = mixedReport.storage.sharedBaseBufferViews[0]
+  assert.equal(mixedGroup.baseClassification, 'verified-zero')
+  assert.equal(mixedGroup.bufferViewFullyZero, true)
+  assert.deepEqual(mixedGroup.sparseExplicitAccessorIndices, [1, 2])
+  assert.deepEqual(mixedGroup.verifiedZeroSparseAccessorIndices, [1, 2])
+  assert.deepEqual(mixedGroup.denseAccessorIndices, [3, 4])
+  assert.equal(mixedGroup.accessorIndices.length, 4)
+  assert.ok(diagnosticCodes(mixedReport, 'INFO').includes('shared-zero-base'))
+
+  const partiallyZeroView = addDenseTargetsSharingView(
+    encodedFixture('B'),
+    1,
+  )
+  const baseViewIndex = partiallyZeroView.document.accessors[1].bufferView
+  appendToBufferView(partiallyZeroView, baseViewIndex, Buffer.from([1, 0, 0, 0]))
+  const partialReport = analyzeGlbMorphs(partiallyZeroView.bytes)
+  const partialGroup = partialReport.storage.sharedBaseBufferViews[0]
+  assert.equal(partialGroup.baseClassification, 'verified-zero')
+  assert.equal(partialGroup.bufferViewFullyZero, false)
+  assert.ok(diagnosticCodes(partialReport, 'INFO').includes('shared-zero-base'))
+
+  const nonZeroMixed = addDenseTargetsSharingView(encodedFixture('explicit-nonzero'), 1)
+  const nonZeroReport = analyzeGlbMorphs(nonZeroMixed.bytes)
+  assert.equal(nonZeroReport.storage.sharedBaseBufferViews[0].baseClassification, 'non-zero-or-unverified')
+  assert.equal(nonZeroReport.storage.sharedBaseBufferViews[0].bufferViewFullyZero, false)
+  assert.ok(diagnosticCodes(nonZeroReport, 'INFO').includes('shared-base'))
+  assert.ok(!diagnosticCodes(nonZeroReport, 'INFO').includes('shared-zero-base'))
+})
+
+test('does not count repeated references to one sparse accessor as independent shared bases', () => {
+  const fixture = encodedFixture('B')
+  const primitive = fixture.document.meshes[0].primitives[0]
+  primitive.targets[1] = { POSITION: primitive.targets[0].POSITION }
+  fixture.bytes = glbBuffer(fixture.document, fixture.binary)
+  const report = analyzeGlbMorphs(fixture.bytes)
+  const group = report.storage.sharedBaseBufferViews[0]
+  assert.deepEqual(group.accessorIndices, [1])
+  assert.deepEqual(group.sparseExplicitAccessorIndices, [1])
+  assert.equal(group.baseClassification, 'non-zero-or-unverified')
+  assert.ok(diagnosticCodes(report, 'INFO').includes('reused-morph-accessor'))
+  assert.ok(!diagnosticCodes(report, 'INFO').includes('shared-zero-base'))
 })
 
 test('dense POSITION, NORMAL, and VEC3 TANGENT deltas audit across meshes and primitives', () => {
@@ -500,6 +605,8 @@ test('reports missing and additional targets and different vertex counts structu
   const addedComparison = compareGlbMorphs(original.bytes, withAdditional.bytes).comparison
   assert.ok(addedComparison.incompatibilities.some(({ code }) => code === 'target-count-changed'))
   assert.ok(addedComparison.differences.some(({ code }) => code === 'additional-target'))
+  const removedComparison = compareGlbMorphs(withAdditional.bytes, original.bytes).comparison
+  assert.ok(removedComparison.differences.some(({ code }) => code === 'missing-target'))
 
   const changedCount = encodedFixture('P')
   const countDocument = fixtureDocument()
@@ -515,6 +622,55 @@ test('reports missing and additional targets and different vertex counts structu
     glbBuffer(countDocument, countBuilder.bytes()),
   ).comparison
   assert.ok(countComparison.incompatibilities.some(({ code }) => code === 'vertex-count-mismatch'))
+})
+
+test('reports mesh, primitive, and target additions on the candidate side', () => {
+  const baseline = encodedFixture('P')
+
+  const extraMesh = encodedFixture('P')
+  const originalMesh = extraMesh.document.meshes[0]
+  extraMesh.document.meshes.push({
+    name: 'additional mesh',
+    extras: originalMesh.extras,
+    primitives: originalMesh.primitives.map((primitive) => ({
+      attributes: { ...primitive.attributes },
+      targets: primitive.targets.map((target) => ({ ...target })),
+    })),
+  })
+  extraMesh.bytes = glbBuffer(extraMesh.document, extraMesh.binary)
+  const addedMesh = compareGlbMorphs(baseline.bytes, extraMesh.bytes).comparison
+  const removedMesh = compareGlbMorphs(extraMesh.bytes, baseline.bytes).comparison
+  assert.ok(addedMesh.incompatibilities.some(({ code }) => code === 'additional-mesh'))
+  assert.ok(removedMesh.incompatibilities.some(({ code }) => code === 'missing-mesh'))
+
+  const extraPrimitive = encodedFixture('P')
+  const sourcePrimitive = extraPrimitive.document.meshes[0].primitives[0]
+  extraPrimitive.document.meshes[0].primitives.push({
+    attributes: { ...sourcePrimitive.attributes },
+    targets: sourcePrimitive.targets.map((target) => ({ ...target })),
+  })
+  extraPrimitive.bytes = glbBuffer(extraPrimitive.document, extraPrimitive.binary)
+  const addedPrimitive = compareGlbMorphs(baseline.bytes, extraPrimitive.bytes).comparison
+  const removedPrimitive = compareGlbMorphs(extraPrimitive.bytes, baseline.bytes).comparison
+  assert.ok(addedPrimitive.incompatibilities.some(({ code }) => code === 'additional-primitive'))
+  assert.ok(removedPrimitive.incompatibilities.some(({ code }) => code === 'missing-primitive'))
+})
+
+test('bounds overlap examples while retaining accurate high-fan-out counts', () => {
+  const bytes = highFanoutFixture(227)
+  const first = analyzeGlbMorphs(bytes)
+  const second = analyzeGlbMorphs(bytes)
+  const summary = first.storage.overlappingAccessorRangeSummary
+
+  assert.equal(summary.totalOverlappingRangePairCount, 25_651)
+  assert.equal(summary.overlappingBufferGroupCount, 1)
+  assert.equal(summary.groups[0].overlapCount, 25_651)
+  assert.equal(summary.retainedPairCount, 32)
+  assert.equal(summary.groups[0].examples.length, 32)
+  assert.equal(summary.truncated, true)
+  assert.equal(first.storage.overlappingAccessorRanges.length, 32)
+  assert.equal(diagnosticCodes(first, 'INFO').filter((code) => code === 'overlapping-accessor-ranges-summary').length, 1)
+  assert.deepEqual(second.storage.overlappingAccessorRangeSummary, summary)
 })
 
 test('reports shared views, reused accessors, and shared sparse views without implying overlap', () => {
