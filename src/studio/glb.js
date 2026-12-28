@@ -46,6 +46,9 @@ export class GLB {
     d.skins.push({name:'GNM',skeleton:0,joints:m.joints.map((_,i)=>i),inverseBindMatrices:this.attr(new Float32Array(inv),'MAT4')})
   }
   mesh(name,m,mat) {
+    const vertexCount=m.pos.length/3
+    for(let i=0;i<m.idx.length;i++)
+      if(m.idx[i]>=vertexCount)throw Error(`Invalid index ${m.idx[i]} in mesh ${name} (vertex count ${vertexCount})`)
     const d=this.doc, attributes={POSITION:this.attr(m.pos,'VEC3',true),
       NORMAL:this.attr(m.norm,'VEC3'),JOINTS_0:this.attr(m.joints,'VEC4'),WEIGHTS_0:this.attr(m.weights,'VEC4')}
     if(m.uv)attributes.TEXCOORD_0=this.attr(m.uv,'VEC2')

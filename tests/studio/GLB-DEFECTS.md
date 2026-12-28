@@ -1,12 +1,12 @@
-# GLB writer defect observed during VTR-008D-A
+# GLB writer defect observed during VTR-008D-A — resolved
 
-`GLB.mesh()` serializes indices without checking that they are less than the
-POSITION accessor count. A synthetic mesh with three positions and indices
-`[0, 1, 3]` is accepted by `mesh()` and `finish()`, although index `3` is
-out of range. This can produce an invalid primitive if malformed mesh data
-reaches the writer.
+`GLB.mesh()` now checks every index against the POSITION vertex count before
+writing any mesh data. A synthetic mesh with three positions and indices
+`[0, 1, 3]` is rejected with an error naming the mesh and invalid index.
+Rejected mesh data leaves the writer unchanged and usable.
 
-The regression suite verifies that valid indices are preserved and in range.
-It does not encode acceptance of invalid indices as expected behavior. No
-production source or generated export was changed; the existing exporter
-pipeline's inputs were not audited for this condition.
+Regression coverage verifies valid triangle indices using Uint8Array,
+Uint16Array, and Uint32Array inputs, rejects indices equal to or greater than
+the vertex count, and verifies writer usability after rejection. This resolves
+the writer validation defect; it does not audit the existing exporter
+pipeline's inputs or expand validation to other glTF constraints.
