@@ -46,6 +46,16 @@ function accessorData(doc, binary, index) {
   return Array.from({ length }, (_, i) => get(i * bytesPerComponent))
 }
 
+function triangleMesh(idx) {
+  return {
+    pos: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    norm: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    joints: new Uint8Array(12),
+    weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    idx,
+  }
+}
+
 test('writes aligned GLB chunks and buffer views', async () => {
   const glb = new GLB()
   glb.view(Uint8Array.of(7, 8, 9))
@@ -116,6 +126,42 @@ test('writes unsigned 32-bit scalar accessors', async () => {
     3, 5125, 'SCALAR',
   ])
   assert.deepEqual(accessorData(doc, binary, index), [0, 1, 2])
+})
+
+test('accepts in-range triangle indices for unsigned index types', async () => {
+  for (const IndexArray of [Uint8Array, Uint16Array, Uint32Array]) {
+    const glb = new GLB()
+    glb.mesh('triangle', triangleMesh(new IndexArray([0, 1, 2])), {})
+
+    const { doc, binary } = await readGlb(glb.finish())
+    const indices = doc.meshes[0].primitives[0].indices
+    assert.deepEqual(accessorData(doc, binary, indices), [0, 1, 2])
+    assert.equal(doc.accessors[indices].componentType, {
+      Uint8Array: 5121,
+      Uint16Array: 5123,
+      Uint32Array: 5125,
+    }[IndexArray.name])
+  }
+})
+
+test('rejects out-of-range mesh indices without mutating the writer', async () => {
+  for (const [invalidIndex, IndexArray] of [
+    [3, Uint16Array],
+    [4, Uint32Array],
+  ]) {
+    const glb = new GLB()
+    const before = JSON.stringify(glb.doc)
+    assert.throws(
+      () => glb.mesh('triangle', triangleMesh(new IndexArray([0, 1, invalidIndex])), {}),
+      (error) => error.message.includes(`index ${invalidIndex}`) && error.message.includes('mesh triangle'),
+    )
+    assert.equal(JSON.stringify(glb.doc), before)
+    assert.equal(glb.parts.length, 0)
+
+    glb.mesh('triangle', triangleMesh(new IndexArray([0, 1, 2])), {})
+    assert.equal(glb.doc.meshes.length, 1)
+    assert.equal((await readGlb(glb.finish())).doc.meshes[0].name, 'triangle')
+  }
 })
 
 test('writes skeleton hierarchy and inverse bind matrices', async () => {
