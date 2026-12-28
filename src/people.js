@@ -64,6 +64,12 @@ export async function create(engine) {
       H.setPerson(p); self.current = Object.assign(p, { name: e.name, params: S, first: e.first }); if (e.more) { bag = bag.filter(id => id !== e.id); had.push(e.id); } engine.reset = true; dress(); came = e.local && !keep ? JSON.stringify(look(e)) : null; await tell(p, wanted); if (wanted()) { self.trim(); if (e.local && !e.thumb) setTimeout(face, 2500, e); } return p;
     },
     find,
+    async studioMaps(id) {
+      const entry = find(id)
+      if (!entry?.local) throw Error('Select a person made from a photo.')
+      const { albedo, relief } = entry.data || await shelf.body(id)
+      return { albedo, relief }
+    },
     /** Is this somebody from behind the Random button? */
     isMore: id => more.some(x => x.id === id),
     /** The id of one of them, in shuffled order: everybody has been seen before anybody comes again, and the last three wait longest. Who was passed over by quick presses stays in the bag. '' if there is nobody else. */

@@ -217,3 +217,5 @@ export async function create(engine) {
   }));
   engine.addModule(self); self.mouth = await createMouth(engine, data); return self;
 }
+
+export { eyeballMesh, fitLids, lidState, rimIndices, NS, SUB, CROSS, CG };

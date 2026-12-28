@@ -227,7 +227,7 @@ export async function create(engine) {
 
   const wanted = () => { const c = engine.params.clothes; return [pick('bottom', c.bottom), pick('top', c.top), pick('shoes', c.shoes)].filter(Boolean); };
   const self = {
-    garments: GARMENTS, colors: COLORS, get worn() { return worn; }, wear, fit, busy: () => cut() && !tiles.need(cut()) ? Promise.all([job, tiles.load([cut()]).catch(() => { })]) : job,
+    tiles, garments: GARMENTS, colors: COLORS, get worn() { return worn; }, wear, fit, busy: () => cut() && !tiles.need(cut()) ? Promise.all([job, tiles.load([cut()]).catch(() => { })]) : job,
     /** Colours from people files may be preset names; the menu compares hex values. */
     normalise() { const c = engine.params.clothes; for (const k of ['topColor', 'bottomColor', 'shoeColor']) { const h = toHex(c[k]); if (h !== c[k]) c[k] = h; } },
     async setPerson(p) { local = p?.local === true; self.normalise(); await wear(wanted()); },

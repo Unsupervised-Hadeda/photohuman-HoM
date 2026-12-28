@@ -41,6 +41,16 @@ The page itself is about 22 MB. The first photo loads about 55 MB more, the firs
 
 To show it inside a sandboxed frame, the page around it needs `allow-same-origin` in the `sandbox` list, or a server that sends `Access-Control-Allow-Origin: *` with every file, because such a frame counts as a foreign site. Without `allow-downloads` the browser blocks the save button without a word, so the app then tells the visitor to save the picture by hand.
 
+## Local studio export
+
+In the People panel, select a person made with Add a photo. Wait for the reveal to finish, then choose **Export GLB** below their name. The browser prepares a single private file on the device. Keep the file private just as you would the person in browser storage. It contains reconstructed skin maps and appearance settings.
+
+In Blender, use File → Import → glTF 2.0. Select skinHead for the facial shape keys, tongue for tongue controls and the GNM armature for head and eye rotation. For a coordinated expression, set the same named key on all affected meshes. The research master links these automatically. The export contains the fitted outfit and uses the current slider settings in a neutral pose. A large groom can take several seconds and substantial memory.
+
+The brows mesh follows the face and carries a paintable transparency map. For EEVEE, use the Blended render method on its material. To change individual strand settings, adjust the brows in the studio and export again.
+
+See [the local verification record](research/vtr/evidence/VTR-008C/results.md) for the differences between this relightable asset and the studio renderer. The exporter lives under src/studio and has no additional dependencies.
+
 ## Put it online
 
 `.github/workflows/pages.yml` puts the app on GitHub Pages after every change to `main`. It needs one setting, once: **Settings → Pages → Source: GitHub Actions**. Any other static host works too: copy `index.html`, `LICENSE`, `assets`, `css`, `src`, `vendor` and `docs`.

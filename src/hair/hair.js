@@ -173,3 +173,5 @@ function controls(engine) {
     r('Lashes and down', 'lashes.length', 'Lash length', 0, 1.5), r('Lashes and down', 'lashes.density', 'Lash thickness', 0, 1.5), r('Lashes and down', 'lashes.curl', 'Lash curl', 0, 1), r('Lashes and down', 'fuzz', 'Fine facial hair', 0, 1),
   ];
 }
+
+export { underColor };

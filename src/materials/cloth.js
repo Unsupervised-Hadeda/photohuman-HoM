@@ -32,7 +32,11 @@ float sheenE(float NoV,float a){float r=a*a;float p=a<.25?-339.2*r+161.4*a-25.9:
 float stitch(float d,float s,float at,float w,float per,float fd,float fs){float W=sqrt(w*w+fd*fd*.4),a=(d-at)/W,t=abs(fract(s/per)-.5)*2.;return exp(-a*a*2.2)*w/W*mix(smoothstep(1.,.62,t),.75,smoothstep(.2,.6,fs/per));}
 #define ST(o,at,w,per) stitch(d,al+o,at,w,per,fd,fs)
 void surface(inout Out o){
- vec3 P=vP,V=normalize(uCam.xyz-P),Ng=normalize(vN);float ff=gl_FrontFacing?1.:-1.;Ng*=ff;int part=int(vInfo.x);uint sty=vInfo.y;
+ vec3 P=vP,V=normalize(uCam.xyz-P),Ng=normalize(vN);float ff=gl_FrontFacing?1.:-1.;
+#ifdef STUDIO_BAKE
+ ff=1.;V=Ng;
+#endif
+ Ng*=ff;int part=int(vInfo.x);uint sty=vInfo.y;
  vec4 col=uCol[part],m=uMat[part],m2=uMat2[part];float L=layer(uLayA.w,P);
  vec3 T=normalize(vT.xyz-Ng*dot(Ng,vT.xyz)+1e-6),B=cross(Ng,T)*vT.w*ff;vec2 uv=vUV*uSize;vec2 dx=dFdx(uv),dy=dFdy(uv),r0=vec2(dFdx(vS.x),dFdy(vS.x)),slub=vec2(uv.x*620.,uv.y*7.);float slubW=length(vec2(dFdx(slub.x),dFdy(slub.x)));float px=max(length(dx),length(dy)),nz=ign(gl_FragCoord.xy,uTime.z);
  vec2 tuv=uv*m.y,tx=dx*m.y*.72,ty=dy*m.y*.72;
@@ -71,6 +75,9 @@ void surface(inout Out o){
  if(sty==10u||sty==11u){float k=sty==10u?abs(fract(uv.x/.0072)-.5)*2.:abs(fract((uv.y+.0085*abs(fract(uv.x/.024)-.5)*2.)/.0068)-.5)*2.,w=px/.0035;tread=mix(smoothstep(.45-w,.45+w,k),.55,smoothstep(.3,.8,w));base*=1.-.62*tread;}   /* rubber tread: notched edge, zigzag underneath */
 base=mix(base,uThread.rgb*(.75+.5*yarn+.25),saturate(thr*1.2));
  vec3 alb=mix(CLAYC*(uLCol[0].w>.5?min(1.,1.45/max(luma(uLCol[0].rgb),.1)):1.),clamp(base,0.,.92),L);float rough=mix(.5,m.w,L),sheen=col.w*L,sa=.42;vec3 sc=mix(vec3(1),sqrt(max(alb,0.)),.55)*sheen;
+#ifdef STUDIO_BAKE
+ bake(alb*mix(1.,cav,.7),normalize(T*n.x+cross(normalize(vN),T)*vT.w*n.y+normalize(vN)),rough,1.-.45*groove);return;
+#endif
  /* ---- light ---- */
  float ao=screenAO(gl_FragCoord.xy),deep=saturate(1.25-2.5*f.z)*L,dao=cav*(1.-.45*groove)*(1.-.4*tread)*(1.-.6*deep),   /* less light reaches the bottom of a fold */
  ap=2.*dao*dao;vec3 mb=aoBounce(ao*mix(1.,dao,.75),alb);
@@ -90,7 +97,7 @@ base=mix(base,uThread.rgb*(.75+.5*yarn+.25),saturate(thr*1.2));
 export function createCloth(engine, draws, tiles) {
   return new MeshMaterial(engine, {
     name: 'cloth', vertex: VERT, fragment: FRAG, cull: false, id: 5,
-    draw(e, p, pass) { const gl = e.gl; for (const g of draws()) { p.set({ uOff: g.off, uSize: g.size }); if (pass === 'SHADE') p.set({ uTall: e.human.templateJoints[1] / e.human.joints[1], uFig: g.turn ? Math.min(1, Math.max(0, (g.fig ?? 0) * 1.5 + .5)) : 1, tFab: tiles, tFold: g.fold, uCol: g.uCol, uMat: g.uMat, uMat2: g.uMat2, uThread: g.uThread }); gl.bindVertexArray(g.vao); gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, 0); } gl.bindVertexArray(null); },
+    draw(e, p, pass) { const gl = e.gl; for (const g of draws()) { p.set({ uOff: g.off, uSize: g.size }); if (pass === 'SHADE') p.set(clothUniforms(e, g, tiles)); gl.bindVertexArray(g.vao); gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, 0); } gl.bindVertexArray(null); },
   });
 }
 
@@ -113,3 +120,6 @@ void main(){vec3 N=normalize(vN),V=normalize(uCam.xyz-vP);float nv=dot(N,V);floa
     for (const g of draws()) { prog.set({ uOff: g.off, uSize: g.size, uCol: g.uCol }); gl.bindVertexArray(g.vao); for (let k = 0; k < 2; k++) { prog.set({ uH: g.def.fuzz * (k + 1) / 2, uK: k }); gl.drawElements(gl.TRIANGLES, g.count, gl.UNSIGNED_INT, 0); } } gl.bindVertexArray(null);
   } };
 }
+
+export { VERT, FRAG };
+export function clothUniforms(e, g, tiles = e.clothes.tiles) { return { uTall: e.human.templateJoints[1] / e.human.joints[1], uFig: g.turn ? Math.min(1, Math.max(0, (g.fig ?? 0) * 1.5 + .5)) : 1, tFab: tiles, tFold: g.fold, uCol: g.uCol, uMat: g.uMat, uMat2: g.uMat2, uThread: g.uThread }; }
