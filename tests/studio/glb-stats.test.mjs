@@ -4,10 +4,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { GLB } from '../../src/studio/glb.js'
 import { analyzeGlb } from '../../tools/glb-stats.mjs'
 
-const tool = new URL('../../tools/glb-stats.mjs', import.meta.url)
+const toolPath = fileURLToPath(new URL('../../tools/glb-stats.mjs', import.meta.url))
 
 function glbBuffer(document, binary = Buffer.alloc(0)) {
   const json = Buffer.from(JSON.stringify(document))
@@ -138,6 +139,65 @@ function triangleDocument({ shared = false, images = false, morph = false, skin 
   return { doc, binary: builder.bytes() }
 }
 
+function sparsePositionGlb({
+  withBase = false,
+  sharedSparseView = false,
+  invalidIndicesView = false,
+  invalidValuesView = false,
+  invalidIndicesBounds = false,
+  invalidValuesBounds = false,
+  repeatedMorphUse = false,
+} = {}) {
+  const doc = makeDocument()
+  const builder = binaryBuilder(doc)
+  let baseView
+  if (withBase) baseView = builder.addView(Buffer.alloc(36))
+  const indicesView = builder.addView(Buffer.alloc(sharedSparseView ? 16 : 4))
+  const valuesView = sharedSparseView ? indicesView : builder.addView(Buffer.alloc(12))
+  const sparse = {
+    count: 1,
+    indices: {
+      bufferView: invalidIndicesView ? 99 : indicesView,
+      componentType: 5121,
+      ...(invalidIndicesBounds ? { byteOffset: 4 } : {}),
+    },
+    values: {
+      bufferView: invalidValuesView ? 99 : valuesView,
+      ...(invalidValuesBounds ? { byteOffset: 1 } : {}),
+    },
+  }
+  doc.accessors.push({
+    ...(withBase ? { bufferView: baseView } : {}),
+    componentType: 5126,
+    type: 'VEC3',
+    count: 3,
+    sparse,
+  })
+  const primitive = {
+    attributes: { POSITION: 0 },
+    ...(repeatedMorphUse ? { targets: [{ POSITION: 0 }, { POSITION: 0 }] } : {}),
+  }
+  doc.meshes.push({ primitives: [primitive] })
+  doc.nodes.push({ mesh: 0 })
+  return glbBuffer(doc, builder.bytes())
+}
+
+function externalBufferGlb({ outOfBounds = false } = {}) {
+  const doc = makeDocument()
+  const builder = binaryBuilder(doc)
+  builder.addView(Buffer.alloc(4))
+  doc.buffers.push({ uri: 'not-fetched.bin', byteLength: 64 })
+  const bufferView = doc.bufferViews.push({
+    buffer: 1,
+    byteOffset: outOfBounds ? 60 : 48,
+    byteLength: outOfBounds ? 8 : 16,
+  }) - 1
+  doc.accessors.push({ bufferView, componentType: 5126, type: 'VEC3', count: 1 })
+  doc.meshes.push({ primitives: [{ attributes: { POSITION: 0 } }] })
+  doc.nodes.push({ mesh: 0 })
+  return glbBuffer(doc, builder.bytes())
+}
+
 function minimalPositionGlb({ indexed = false, shared = false } = {}) {
   const { doc, binary } = triangleDocument({ shared })
   if (!indexed) {
@@ -245,7 +305,19 @@ test('identifies non-triangle topology without reporting a triangle total', () =
 
 test('reports unsupported compressed, sparse, external, and image data explicitly', () => {
   const doc = makeDocument()
-  doc.accessors.push({ componentType: 5126, type: 'VEC3', count: 3, sparse: { count: 1 } })
+  const builder = binaryBuilder(doc)
+  const indices = builder.addView(Buffer.alloc(4))
+  const values = builder.addView(Buffer.alloc(12))
+  doc.accessors.push({
+    componentType: 5126,
+    type: 'VEC3',
+    count: 3,
+    sparse: {
+      count: 1,
+      indices: { bufferView: indices, componentType: 5121 },
+      values: { bufferView: values },
+    },
+  })
   doc.meshes.push({
     primitives: [{
       attributes: { POSITION: 0 },
@@ -254,13 +326,49 @@ test('reports unsupported compressed, sparse, external, and image data explicitl
   })
   doc.images.push({ name: 'remote', uri: 'not-fetched.png', mimeType: 'image/png' })
   doc.textures.push({ source: 0 })
-  const stats = analyzeGlb(glbBuffer(doc))
+  const stats = analyzeGlb(glbBuffer(doc, builder.bytes()))
   assert.equal(stats.geometry.meshes[0].primitives[0].measurementStatus, 'partially-unavailable')
   assert.equal(stats.geometry.meshes[0].submittedVertexCount, null)
   assert.equal(stats.images.images[0].status, 'external-unresolved')
   assert.ok(stats.warnings.some((warning) => warning.includes('sparse data')))
   assert.ok(stats.warnings.some((warning) => warning.includes('KHR_draco_mesh_compression')))
   assert.ok(stats.warnings.some((warning) => warning.includes('not fetched')))
+})
+
+test('counts sparse accessor index and value storage without expanding logical payload', () => {
+  const stats = analyzeGlb(sparsePositionGlb())
+  assert.equal(stats.geometry.logicalPayloadBytes, 36)
+  assert.equal(stats.geometry.referencedLogicalPayloadBytes, 36)
+  assert.equal(stats.geometry.uniqueBufferViewStorageBytes, 16)
+  assert.ok(stats.warnings.some((warning) => warning.includes('sparse accessor decoding is unsupported')))
+})
+
+test('includes sparse storage alongside base storage and deduplicates shared views', () => {
+  const withBase = analyzeGlb(sparsePositionGlb({ withBase: true }))
+  assert.equal(withBase.geometry.uniqueBufferViewStorageBytes, 52)
+  assert.equal(withBase.geometry.logicalPayloadBytes, 36)
+
+  const shared = analyzeGlb(sparsePositionGlb({ sharedSparseView: true, repeatedMorphUse: true }))
+  assert.equal(shared.geometry.uniqueBufferViewStorageBytes, 16)
+  assert.equal(shared.morphTargets.logicalPayloadBytes, 36)
+  assert.equal(shared.morphTargets.referencedLogicalPayloadBytes, 72)
+  assert.equal(shared.morphTargets.uniqueBufferViewStorageBytes, 16)
+})
+
+test('rejects invalid sparse buffer-view references and out-of-bounds sparse data', () => {
+  assert.throws(() => analyzeGlb(sparsePositionGlb({ invalidIndicesView: true })), /sparse\.indices\.bufferView references missing bufferView 99/)
+  assert.throws(() => analyzeGlb(sparsePositionGlb({ invalidValuesView: true })), /sparse\.values\.bufferView references missing bufferView 99/)
+  assert.throws(() => analyzeGlb(sparsePositionGlb({ invalidIndicesBounds: true })), /sparse\.indices exceeds bufferViews/)
+  assert.throws(() => analyzeGlb(sparsePositionGlb({ invalidValuesBounds: true })), /sparse\.values exceeds bufferViews/)
+})
+
+test('validates views against their own external buffer without fetching external data', () => {
+  const stats = analyzeGlb(externalBufferGlb())
+  assert.equal(stats.geometry.logicalPayloadBytes, 12)
+  assert.equal(stats.geometry.uniqueBufferViewStorageBytes, null)
+  assert.equal(stats.geometry.meshes[0].primitives[0].measurementStatus, 'partially-unavailable')
+  assert.ok(stats.warnings.some((warning) => warning.includes('external buffer data is not fetched')))
+  assert.throws(() => analyzeGlb(externalBufferGlb({ outOfBounds: true })), /exceeds buffers\[1\]\.byteLength/)
 })
 
 test('rejects invalid headers, truncated files, and invalid buffer view references', () => {
@@ -292,20 +400,20 @@ test('CLI output is deterministic, accepts paths with spaces, and returns useful
   const path = join(directory, 'synthetic character.glb')
   try {
     await writeFile(path, minimalPositionGlb())
-    const run = () => spawnSync(process.execPath, [tool.pathname, path, '--json'], { encoding: 'utf8' })
+    const run = () => spawnSync(process.execPath, [toolPath, path, '--json'], { encoding: 'utf8' })
     const first = run()
     const second = run()
     assert.equal(first.status, 0, first.stderr)
     assert.equal(second.status, 0, second.stderr)
     assert.deepEqual(JSON.parse(first.stdout), JSON.parse(second.stdout))
     assert.equal(JSON.parse(first.stdout).geometry.triangleCount, 1)
-    const human = spawnSync(process.execPath, [tool.pathname, path], { encoding: 'utf8' })
+    const human = spawnSync(process.execPath, [toolPath, path], { encoding: 'utf8' })
     assert.equal(human.status, 0, human.stderr)
     assert.match(human.stdout, /GLB asset statistics/)
     assert.match(human.stdout, /theoretical/)
-    assert.equal(spawnSync(process.execPath, [tool.pathname], { encoding: 'utf8' }).status, 2)
+    assert.equal(spawnSync(process.execPath, [toolPath], { encoding: 'utf8' }).status, 2)
     await writeFile(path, Buffer.from('broken'))
-    const invalid = spawnSync(process.execPath, [tool.pathname, path], { encoding: 'utf8' })
+    const invalid = spawnSync(process.execPath, [toolPath, path], { encoding: 'utf8' })
     assert.equal(invalid.status, 1)
     assert.match(invalid.stderr, /glb-stats: Invalid GLB/)
     assert.equal((await readFile(path)).toString(), 'broken')

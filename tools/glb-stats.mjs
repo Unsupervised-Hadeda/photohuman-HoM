@@ -205,14 +205,20 @@ function analyzeDocument(parsed) {
   const skins = asArray(doc, 'skins')
   const animations = asArray(doc, 'animations')
   const buffers = asArray(doc, 'buffers')
-  const buffer = buffers[0]
-  const bufferLength = buffer?.byteLength === undefined
-    ? null
-    : nonNegativeInteger(buffer.byteLength, 'buffers[0].byteLength')
-  if (buffer?.uri) warn('External buffer URIs are not fetched; their data-dependent measurements are unavailable.')
-  if (bufferLength !== null && binary && bufferLength > binary.length) {
-    fail(`Invalid GLB: declared buffer length ${bufferLength} exceeds BIN chunk size ${binary.length}`)
-  }
+  const bufferInfo = buffers.map((buffer, index) => {
+    if (!buffer || typeof buffer !== 'object') fail(`Invalid GLB: buffers[${index}] must be an object`)
+    const byteLength = buffer.byteLength === undefined
+      ? null
+      : nonNegativeInteger(buffer.byteLength, `buffers[${index}].byteLength`)
+    if (buffer.uri) {
+      warn(`buffers[${index}] has an external URI; external buffer data is not fetched and its data-dependent measurements are unavailable.`)
+    }
+    const embedded = index === 0 && !buffer.uri && binary !== null
+    if (embedded && byteLength !== null && byteLength > binary.length) {
+      fail(`Invalid GLB: declared buffer length ${byteLength} exceeds BIN chunk size ${binary.length}`)
+    }
+    return { byteLength, embedded }
+  })
 
   const viewInfo = bufferViews.map((view, index) => {
     if (!view || typeof view !== 'object') fail(`Invalid GLB: bufferViews[${index}] must be an object`)
@@ -225,9 +231,12 @@ function analyzeDocument(parsed) {
     if (!Number.isSafeInteger(offset + length)) fail(`Invalid GLB: bufferViews[${index}] byte range is too large`)
     const compressed = Boolean(view.extensions?.EXT_meshopt_compression)
     if (compressed) warn(`bufferViews[${index}] uses EXT_meshopt_compression; decoded storage measurements are unavailable.`)
-    const sourceBuffer = buffers[bufferIndex]
-    const isAvailable = bufferIndex === 0 && !sourceBuffer?.uri && binary !== null
-    if (bufferLength !== null && offset + length > bufferLength) {
+    const sourceBuffer = bufferInfo[bufferIndex]
+    if (sourceBuffer.byteLength === null) {
+      fail(`Invalid GLB: buffers[${bufferIndex}].byteLength is required by bufferViews[${index}]`)
+    }
+    const isAvailable = sourceBuffer.embedded
+    if (offset + length > sourceBuffer.byteLength) {
       fail(`Invalid GLB: bufferViews[${index}] exceeds buffers[${bufferIndex}].byteLength`)
     }
     if (isAvailable && offset + length > binary.length) {
@@ -251,12 +260,14 @@ function analyzeDocument(parsed) {
     const byteOffset = nonNegativeInteger(accessor.byteOffset ?? 0, `accessors[${index}].byteOffset`)
     let available = false
     let bufferViewIndex = null
+    const referencedBufferViewIndices = new Set()
     let physicalElementBytes = matrixElementBytes(accessor.type, componentBytes)
     if (accessor.bufferView !== undefined) {
       bufferViewIndex = accessor.bufferView
       if (!Number.isInteger(bufferViewIndex) || bufferViewIndex < 0 || bufferViewIndex >= viewInfo.length) {
         fail(`Invalid GLB: accessors[${index}].bufferView references missing bufferView ${bufferViewIndex}`)
       }
+      referencedBufferViewIndices.add(bufferViewIndex)
       const view = viewInfo[bufferViewIndex]
       const stride = doc.bufferViews[bufferViewIndex].byteStride ?? physicalElementBytes
       if (!Number.isSafeInteger(stride) || stride < physicalElementBytes) {
@@ -272,6 +283,46 @@ function analyzeDocument(parsed) {
     }
     if (accessor.sparse) {
       warn(`accessors[${index}] uses sparse data; sparse accessor decoding is unsupported.`)
+      const sparse = accessor.sparse
+      const sparseCount = nonNegativeInteger(sparse.count, `accessors[${index}].sparse.count`)
+      if (sparseCount > count) fail(`Invalid GLB: accessors[${index}].sparse.count exceeds accessor count`)
+      if (!sparse.indices || typeof sparse.indices !== 'object' || Array.isArray(sparse.indices)) {
+        fail(`Invalid GLB: accessors[${index}].sparse.indices must be an object`)
+      }
+      if (!sparse.values || typeof sparse.values !== 'object' || Array.isArray(sparse.values)) {
+        fail(`Invalid GLB: accessors[${index}].sparse.values must be an object`)
+      }
+      const sparseIndices = sparse.indices
+      const sparseValues = sparse.values
+      const indicesViewIndex = sparseIndices.bufferView
+      const valuesViewIndex = sparseValues.bufferView
+      for (const [label, viewIndex] of [
+        ['indices', indicesViewIndex],
+        ['values', valuesViewIndex],
+      ]) {
+        if (!Number.isInteger(viewIndex) || viewIndex < 0 || viewIndex >= viewInfo.length) {
+          fail(`Invalid GLB: accessors[${index}].sparse.${label}.bufferView references missing bufferView ${viewIndex}`)
+        }
+        referencedBufferViewIndices.add(viewIndex)
+      }
+      const sparseIndexBytes = COMPONENT_BYTES.get(sparseIndices.componentType)
+      if (![1, 2, 4].includes(sparseIndexBytes) || ![5121, 5123, 5125].includes(sparseIndices.componentType)) {
+        fail(`Invalid GLB: accessors[${index}].sparse.indices has an unsupported componentType ${sparseIndices.componentType}`)
+      }
+      const indicesOffset = nonNegativeInteger(
+        sparseIndices.byteOffset ?? 0, `accessors[${index}].sparse.indices.byteOffset`,
+      )
+      const valuesOffset = nonNegativeInteger(
+        sparseValues.byteOffset ?? 0, `accessors[${index}].sparse.values.byteOffset`,
+      )
+      const sparseIndicesEnd = indicesOffset + sparseCount * sparseIndexBytes
+      const sparseValuesEnd = valuesOffset + sparseCount * physicalElementBytes
+      if (!Number.isSafeInteger(sparseIndicesEnd) || sparseIndicesEnd > viewInfo[indicesViewIndex].length) {
+        fail(`Invalid GLB: accessors[${index}].sparse.indices exceeds bufferViews[${indicesViewIndex}]`)
+      }
+      if (!Number.isSafeInteger(sparseValuesEnd) || sparseValuesEnd > viewInfo[valuesViewIndex].length) {
+        fail(`Invalid GLB: accessors[${index}].sparse.values exceeds bufferViews[${valuesViewIndex}]`)
+      }
       available = false
     }
     if (accessor.extensions?.KHR_mesh_quantization) {
@@ -279,7 +330,8 @@ function analyzeDocument(parsed) {
     }
     return {
       count, componentBytes, components, type: accessor.type, componentType: accessor.componentType,
-      logicalPayloadBytes, bufferViewIndex, byteOffset, physicalElementBytes, available,
+      logicalPayloadBytes, bufferViewIndex, referencedBufferViewIndices: [...referencedBufferViewIndices],
+      byteOffset, physicalElementBytes, available,
     }
   })
 
@@ -581,9 +633,9 @@ function analyzeDocument(parsed) {
   const uniqueBaseIds = new Set(baseUses.map((use) => use.accessorIndex))
   const uniqueMorphIds = new Set(morphUses.map((use) => use.accessorIndex))
   const uniqueBaseViews = new Set([...uniqueBaseIds]
-    .map((id) => accessorInfo[id].bufferViewIndex).filter((id) => id !== null))
+    .flatMap((id) => accessorInfo[id].referencedBufferViewIndices))
   const uniqueMorphViews = new Set([...uniqueMorphIds]
-    .map((id) => accessorInfo[id].bufferViewIndex).filter((id) => id !== null))
+    .flatMap((id) => accessorInfo[id].referencedBufferViewIndices))
   const uniqueImageViews = new Set(imageStats
     .filter((image) => image.embedded && image.bufferViewIndex !== undefined)
     .map((image) => image.bufferViewIndex))
